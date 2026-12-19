@@ -82,6 +82,9 @@ export default function Game() {
   }
   function stop() {
     r.id++;
+    clearTimeout(r.deadline);
+    if (video.current) video.current.srcObject = null;
+    r.busy = false;
     r.stream?.getTracks().forEach((t) => t.stop());
     r.stream = null;
     r.model?.close();
@@ -95,17 +98,22 @@ export default function Game() {
     show("home");
   }
   function fail(e) {
+    const stage = r.state;
+    const reasons = {
+      NotFoundError: "No camera detected. Open this link in Chrome on your phone or computer. A remote browser may have no webcam.",
+      NotAllowedError: "Check camera permission for this site and for your browser in device settings. Then retry.",
+      NotReadableError: "Camera busy or unavailable. Close other camera apps and check your camera privacy switch.",
+      secure: "Open this page directly in a browser over HTTPS to use your camera.",
+      blocked: "This preview blocks camera access. Open the game in a separate Chrome or Safari tab.",
+      ended: "Camera disconnected. Check the camera and try again.",
+      permissionTimeout: "No camera response. Open this link in Chrome or Safari and allow camera access when prompted.",
+      videoTimeout: "The camera did not deliver video. Close other camera apps and try again.",
+      tracker: "Hand tracking did not load. Check your connection and retry in a current browser.",
+    };
     stop();
     show("error");
-    message(
-      e.name === "NotAllowedError"
-        ? "Camera access was blocked. Allow camera access in your browser and try again."
-        : e.name === "NotFoundError"
-          ? "No camera found. Connect a webcam or use pointer mode."
-          : e.message === "secure"
-            ? "Open the game over HTTPS or localhost for camera access."
-            : "Couldn’t start tracking. Close other camera apps and try again.",
-    );
+    message(reasons[e.message] || (stage === "tracking" ? reasons.tracker : reasons[e.name]) ||
+      (stage === "loading" || stage === "preview" ? reasons.videoTimeout : reasons.tracker));
   }
   function start() {
     points(0);
@@ -144,27 +152,49 @@ export default function Game() {
     r.cam = cam;
     const id = r.id;
     if (!cam) return start();
-    show("loading");
+    function stage(name, duration, reason) {
+      clearTimeout(r.deadline);
+      show(name);
+      r.deadline = setTimeout(() => {
+        if (id === r.id) fail(Error(reason));
+      }, duration);
+    }
+    stage("loading", 25000, "permissionTimeout");
     try {
-      if (!navigator.mediaDevices) throw Error("secure");
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 640 },
-          height: { ideal: 480 },
-          facingMode: "user",
-        },
-        audio: false,
-      });
+      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)
+        throw Error("secure");
+      if (document.featurePolicy?.allowsFeature?.("camera") === false)
+        throw Error("blocked");
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: { ideal: "user" } },
+          audio: false,
+        });
+      } catch (e) {
+        if (id !== r.id) return;
+        if (!["OverconstrainedError", "NotFoundError"].includes(e.name)) throw e;
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      }
       if (id !== r.id) return stream.getTracks().forEach((t) => t.stop());
       r.stream = stream;
       stream.getVideoTracks()[0].onended = () => {
-        if (id === r.id) fail(Error());
+        if (id === r.id) fail(Error("ended"));
       };
-      video.current.srcObject = stream;
-      await video.current.play();
+      stage("preview", 10000, "videoTimeout");
+      const player = video.current;
+      player.hidden = false;
+      player.muted = true;
+      player.playsInline = true;
+      player.srcObject = stream;
+      await player.play();
+      if (id !== r.id) return;
+      stage("tracking", 45000, "tracker");
       const { makeTracker } = await import("./tracker");
+      if (id !== r.id) return;
       const model = await makeTracker();
       if (id !== r.id) return model.close();
+      clearTimeout(r.deadline);
       r.model = model;
       r.hold = 0;
       r.last = -1;
@@ -217,7 +247,7 @@ export default function Game() {
           if (id === r.id) fail(e);
           return;
         } finally {
-          r.busy = false;
+          if (id === r.id) r.busy = false;
         }
         if (id !== r.id) return;
         t = performance.now();
@@ -291,7 +321,9 @@ export default function Game() {
         }}
       />
       <video
+        autoPlay
         muted
+        style={{ zIndex: 2 }}
         playsInline
         ref={video}
         hidden={!r.cam || view === "loading"}
@@ -391,11 +423,17 @@ export default function Game() {
               </button>
             </>
           )}
-          {view === "loading" && (
+          {["loading", "preview", "tracking"].includes(view) && (
             <>
               <Camera size={50} />
-              <h2>Starting camera</h2>
-              <p>Allow camera access. Video stays on this device.</p>
+              <h2 aria-live="polite">
+                {view === "loading" ? "Camera permission" : view === "preview" ? "Starting video" : "Loading hand tracking"}
+              </h2>
+              <p>
+                {view === "loading"
+                  ? "Tap Allow. No prompt? Open this link in Chrome or Safari."
+                  : view === "preview" ? "Waiting for live video…" : "Camera connected. Video stays on your device."}
+              </p>
               <button onClick={home}>
                 <X />
                 Cancel
@@ -404,7 +442,7 @@ export default function Game() {
           )}
           {view === "error" && (
             <>
-              <h2>Camera unavailable</h2>
+              <h2>Setup stopped</h2>
               <p>{msg}</p>
               <button className="primary" onClick={() => launch(true)}>
                 Try again
@@ -417,7 +455,7 @@ export default function Game() {
           {view === "ready" && (
             <>
               <Hand size={56} />
-              <h2>Show your palm</h2>
+              <h2>{tracking ? "Hand detected" : "Show your palm"}</h2>
               <p>
                 Hold your open hand up for a second to start. Swipe with your
                 index finger to slice.
