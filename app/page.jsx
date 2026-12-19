@@ -12,7 +12,6 @@ import {
   X,
   Pause,
   Play,
-  Hand,
   Timer,
   House,
 } from "lucide-react";
@@ -49,6 +48,34 @@ const decor = (
     ))}
   </div>
 );
+// Use low-resolution motion while the fingertip detector downloads.
+// Ignore isolated noise and whole-frame lighting changes.
+function motionReader() {
+  const surface = document.createElement("canvas");
+  surface.width = 80;
+  surface.height = 60;
+  const ctx = surface.getContext("2d", { willReadFrequently: true });
+  let previous;
+  return (video) => {
+    ctx.drawImage(video, 0, 0, 80, 60);
+    const pixels = ctx.getImageData(0, 0, 80, 60).data;
+    const last = previous;
+    previous = pixels;
+    if (!last) return;
+    let count = 0, x = 0, y = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const change = Math.abs(pixels[i] - last[i]) +
+        Math.abs(pixels[i+1] - last[i+1]) + Math.abs(pixels[i+2] - last[i+2]);
+      if (change < 105) continue;
+      count++;
+      x += (i / 4) % 80;
+      y += Math.floor(i / 320);
+    }
+    if (count < 16 || count > 1440) return;
+    return { x: (x / count + 0.5) / 80, y: (y / count + 0.5) / 60 };
+  };
+}
+
 export default function Game() {
   const [view, set] = useState("home"),
     [best, record] = useState(0),
@@ -62,6 +89,18 @@ export default function Game() {
     video = useRef(),
     cursor = useRef(),
     r = useRef({ state: "home", sound: true, id: 0 }).current;
+  const [motion, setMotion] = useState(false);
+  function prepareTracker() {
+    if (!r.pending) {
+      const job = import("./tracker").then(({ makeTracker }) => makeTracker())
+        .catch(() => {
+          if (r.pending === job) r.pending = null;
+          return null;
+        });
+      r.pending = job;
+    }
+    return r.pending;
+  }
   function show(v) {
     r.state = v;
     set(v);
@@ -87,6 +126,8 @@ export default function Game() {
     r.busy = false;
     r.stream?.getTracks().forEach((t) => t.stop());
     r.stream = null;
+    r.motion = null;
+    setMotion(false);
     r.model?.close();
     r.model = null;
     r.cam = false;
@@ -96,6 +137,7 @@ export default function Game() {
   function home() {
     stop();
     show("home");
+    if (!document.hidden) prepareTracker();
   }
   function fail(e) {
     const stage = r.state;
@@ -165,6 +207,7 @@ export default function Game() {
         throw Error("secure");
       if (document.featurePolicy?.allowsFeature?.("camera") === false)
         throw Error("blocked");
+      prepareTracker();
       let stream;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
@@ -189,16 +232,23 @@ export default function Game() {
       player.srcObject = stream;
       await player.play();
       if (id !== r.id) return;
-      stage("tracking", 45000, "tracker");
-      const { makeTracker } = await import("./tracker");
-      if (id !== r.id) return;
-      const model = await makeTracker();
-      if (id !== r.id) return model.close();
       clearTimeout(r.deadline);
-      r.model = model;
-      r.hold = 0;
       r.last = -1;
-      show("ready");
+      r.detect = 0;
+      r.hold = 0;
+      r.motion = motionReader();
+      setMotion(true);
+      start();
+      // First playable frame never waits for the neural network.
+      const job = prepareTracker();
+      job.then((model) => {
+        if (!model || id !== r.id || r.pending !== job) return;
+        r.pending = null;
+        r.model = model;
+        r.game?.clear();
+        track(false);
+        setMotion(false);
+      });
     } catch (e) {
       if (id === r.id) fail(e);
     }
@@ -216,6 +266,7 @@ export default function Game() {
       r.best = Number(localStorage.getItem("airslice")) || 0;
       record(r.best);
     } catch {}
+    prepareTracker();
     let raf,
       last = performance.now();
     async function loop(t) {
@@ -231,34 +282,42 @@ export default function Game() {
       if (r.state === "playing") r.game.frame(dt, t, elapsed);
       if (
         !r.busy &&
-        r.model &&
+        (r.model || (r.motion && r.state === "playing")) &&
         v.readyState >= 2 &&
         v.currentTime !== r.last &&
         t - (r.detect || 0) > 32
       ) {
         r.last = v.currentTime;
         r.detect = t;
-        let hand;
+        let hand, tip;
         const id = r.id;
-        r.busy = true;
-        try {
-          hand = await r.model.read(v);
-        } catch (e) {
-          if (id === r.id) fail(e);
-          return;
-        } finally {
-          if (id === r.id) r.busy = false;
+        if (r.model) {
+          r.busy = true;
+          try {
+            hand = await r.model.read(v);
+            tip = hand?.[8];
+          } catch {
+            if (id !== r.id) return;
+            r.model.close();
+            r.model = null;
+            r.game?.clear();
+            setMotion(true);
+          } finally {
+            if (id === r.id) r.busy = false;
+          }
+        } else {
+          tip = r.motion(v);
         }
         if (id !== r.id) return;
         t = performance.now();
-        track(!!hand);
-        if (hand) {
+        track(!!tip);
+        if (tip) {
           const clamp = (n) => Math.min(1, Math.max(0, (n - 0.1) / 0.8));
-          const x = clamp(1 - hand[8].x) * innerWidth,
-            y = clamp(hand[8].y) * innerHeight;
+          const x = clamp(1 - tip.x) * innerWidth,
+            y = clamp(tip.y) * innerHeight;
           cursor.current.style.transform = "translate(" + x + "px," + y + "px)";
           if (r.state === "playing") r.game.move(x, y, t);
-          else {
+          else if (hand) {
             const palm = [8, 12, 16, 20].every(
               (i) => hand[i].y < hand[i - 2].y,
             );
@@ -286,7 +345,7 @@ export default function Game() {
       if (document.hidden) {
         if (r.cam) home();
         else if (r.state === "playing") pause();
-      }
+      } else if (r.state === "home") prepareTracker();
     }
     function fullscreen() {
       expand(!!document.fullscreenElement);
@@ -298,6 +357,8 @@ export default function Game() {
     window.addEventListener("pagehide", home);
     return () => {
       cancelAnimationFrame(raf);
+      r.pending?.then((model) => model?.close());
+      r.pending = null;
       stop();
       window.removeEventListener("keydown", key);
       document.removeEventListener("visibilitychange", hidden);
@@ -402,14 +463,14 @@ export default function Game() {
           </button>
         </>
       ) : view === "playing" ? (
-        r.cam && !tracking && <aside>Show your hand to the camera</aside>
+        r.cam && !tracking && <aside>{motion ? "Motion mode · Swipe your hand" : "Show your hand to the camera"}</aside>
       ) : (
         <article>
           {view === "help" && (
             <>
               <h2>How to play</h2>
               <p>
-                Allow camera access and hold up an open palm to start. Swipe
+                Allow camera access to start immediately. Swipe
                 your index finger through flying fruit, or use your mouse or
                 finger on the screen.
               </p>
@@ -423,16 +484,16 @@ export default function Game() {
               </button>
             </>
           )}
-          {["loading", "preview", "tracking"].includes(view) && (
+          {["loading", "preview"].includes(view) && (
             <>
               <Camera size={50} />
               <h2 aria-live="polite">
-                {view === "loading" ? "Camera permission" : view === "preview" ? "Starting video" : "Loading hand tracking"}
+                {view === "loading" ? "Camera permission" : "Starting video"}
               </h2>
               <p>
                 {view === "loading"
                   ? "Tap Allow. No prompt? Open this link in Chrome or Safari."
-                  : view === "preview" ? "Waiting for live video…" : "Camera connected. Video stays on your device."}
+                  : "Waiting for live video…"}
               </p>
               <button onClick={home}>
                 <X />
@@ -452,16 +513,6 @@ export default function Game() {
               </button>
             </>
           )}
-          {view === "ready" && (
-            <>
-              <Hand size={56} />
-              <h2>{tracking ? "Hand detected" : "Show your palm"}</h2>
-              <p>
-                Hold your open hand up for a second to start. Swipe with your
-                index finger to slice.
-              </p>
-            </>
-          )}
           {active && <h2>Paused</h2>}
           {view === "end" && (
             <>
@@ -474,7 +525,7 @@ export default function Game() {
               <button className="primary" onClick={active ? pause : start}>
                 {active ? "Resume" : "Play again"}
               </button>
-              {r.cam && <p>Or hold up an open palm for a second.</p>}
+              {r.cam && !motion && <p>Or hold up an open palm for a second.</p>}
               <button className="alt" onClick={home}>
                 Main menu
               </button>
